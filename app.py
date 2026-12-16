@@ -345,3 +345,170 @@ async def generate_video(req: VideoRequest):
                 os.remove(out_path)
             except OSError:
                 pass
+
+# ==============================================================================
+# Cricinfo / ESPN Player Search Endpoint for Indus Gamers Simulation Cricket
+# ==============================================================================
+import urllib.request
+import urllib.parse
+import json
+import re
+from fastapi import Query
+from bs4 import BeautifulSoup
+
+def _fetch_json(url: str, headers: dict = None, timeout: int = 8):
+    try:
+        req = urllib.request.Request(
+            url,
+            headers=headers or {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except Exception:
+        return None
+
+def _fetch_cricbuzz_stats(player_name: str):
+    """Fallback parser to capture full T20 career figures if available on Cricbuzz."""
+    try:
+        search_url = f"https://www.cricbuzz.com/api/player-search/{urllib.parse.quote(player_name)}"
+        data = _fetch_json(search_url)
+        if not data or not data.get("player"):
+            return None
+        
+        cb_id = str(data["player"][0].get("id"))
+        profile_url = f"https://www.cricbuzz.com/profiles/{cb_id}/x"
+        
+        req = urllib.request.Request(
+            profile_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+            
+        soup = BeautifulSoup(html, "html.parser")
+        tables = soup.find_all("table")
+        
+        stats = {
+            "t20Matches": 0, "runs": 0, "batAvg": 0.0, "batSR": 0.0,
+            "wickets": 0, "bowlAvg": 0.0, "bowlEcon": 0.0, "bowlSR": 0.0
+        }
+        
+        for table in tables:
+            rows = table.find_all("tr")
+            if not rows:
+                continue
+            headers = [c.get_text(strip=True).upper() for c in rows[0].find_all(["th", "td"])]
+            t20_col = -1
+            for idx, h in enumerate(headers):
+                if h in ["T20", "T20I"]:
+                    t20_col = idx
+                    break
+            if t20_col == -1:
+                continue
+                
+            for r in rows[1:]:
+                cells = [c.get_text(strip=True) for c in r.find_all(["th", "td"])]
+                if len(cells) <= t20_col:
+                    continue
+                label = cells[0].upper()
+                raw_val = cells[t20_col].replace(",", "")
+                try:
+                    num_val = float(raw_val) if "." in raw_val else int(raw_val)
+                except Exception:
+                    num_val = 0
+                
+                if "MATCHES" in label and stats["t20Matches"] == 0:
+                    stats["t20Matches"] = int(num_val)
+                elif "RUNS" in label and "AVG" not in label and stats["runs"] == 0:
+                    stats["runs"] = int(num_val)
+                elif "AVG" in label and stats["batAvg"] == 0.0 and "BOWL" not in label:
+                    stats["batAvg"] = round(float(num_val), 2)
+                elif "SR" in label and stats["batSR"] == 0.0:
+                    stats["batSR"] = round(float(num_val), 2)
+                elif "WKTS" in label or "WICKETS" in label:
+                    stats["wickets"] = int(num_val)
+                elif "ECON" in label and stats["bowlEcon"] == 0.0:
+                    stats["bowlEcon"] = round(float(num_val), 2)
+                elif "BOWL AVG" in label or ("AVG" in label and stats["wickets"] > 0 and stats["bowlAvg"] == 0.0):
+                    stats["bowlAvg"] = round(float(num_val), 2)
+                    
+        return stats if stats["t20Matches"] > 0 else None
+    except Exception:
+        return None
+
+@app.get("/cricinfo-player")
+def get_cricinfo_player(query: str = Query(..., description="Player name to search"), country: str = Query("", description="Optional country name")):
+    """Searches official ESPN Cricinfo database and returns player profile, image, and T20 career stats."""
+    search_url = f"https://site.web.api.espn.com/apis/search/v2?query={urllib.parse.quote(query)}&type=player"
+    search_data = _fetch_json(search_url)
+    
+    candidates = []
+    if not search_data:
+        return {"candidates": []}
+        
+    for res_type in search_data.get("results", []):
+        for content in res_type.get("contents", []):
+            if content.get("sport") != "cricket":
+                continue
+                
+            uid = content.get("uid", "")
+            player_id = uid.split("~a:")[-1] if "~a:" in uid else content.get("id")
+            display_name = content.get("displayName", query)
+            player_country = content.get("subtitle") or country or "Unknown"
+            
+            # Fetch detailed athlete bio from ESPN Cricket Core
+            bio_url = f"https://site.api.espn.com/apis/common/v3/sports/cricket/athletes/{player_id}"
+            bio_data = _fetch_json(bio_url)
+            
+            role = "BAT"
+            bat_style = None
+            bowl_style = None
+            full_name = display_name
+            photo = content.get("image", {}).get("default") or f"https://a.espncdn.com/i/headshots/cricket/players/full/{player_id}.png"
+            
+            if bio_data and bio_data.get("athlete"):
+                ath = bio_data["athlete"]
+                full_name = ath.get("displayName") or ath.get("fullName") or display_name
+                pos_name = ((ath.get("position") or {}).get("name") or "").lower()
+                
+                if any(w in pos_name for w in ["wicketkeeper", "wicket-keeper", "wk"]):
+                    role = "WK"
+                elif any(w in pos_name for w in ["allrounder", "all-rounder", "all rounder"]):
+                    role = "AR"
+                elif any(w in pos_name for w in ["bowler", "bowling"]):
+                    role = "BOWL"
+                else:
+                    role = "BAT"
+                    
+                bat_styles = ath.get("batStyle", [])
+                if bat_styles and isinstance(bat_styles, list):
+                    bat_style = bat_styles[0].get("description")
+                    
+            # Extract or resolve career stats
+            cb_stats = _fetch_cricbuzz_stats(display_name)
+            
+            # Default placeholder figures if no domestic/international record exists
+            stats = cb_stats or {
+                "t20Matches": 1,
+                "runs": 25,
+                "batAvg": 22.5,
+                "batSR": 115.0,
+                "wickets": 0,
+                "bowlAvg": 0.0,
+                "bowlEcon": 0.0,
+                "bowlSR": 0.0
+            }
+            
+            candidates.append({
+                "key": f"ci:{player_id}",
+                "source": "cricinfo",
+                "name": full_name,
+                "country": player_country,
+                "role": role,
+                "battingStyle": bat_style,
+                "bowlingStyle": bowl_style,
+                "photo": photo,
+                "stats": stats
+            })
+            
+    return {"candidates": candidates[:4]}
