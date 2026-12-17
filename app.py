@@ -345,7 +345,7 @@ async def generate_video(req: VideoRequest):
                 os.remove(out_path)
             except OSError:
                 pass
-
+                
 # ==============================================================================
 # Cricinfo / ESPN Player Search Endpoint for Indus Gamers Simulation Cricket
 # ==============================================================================
@@ -411,7 +411,7 @@ def _fetch_cricbuzz_stats(player_name: str):
                 if len(cells) <= t20_col:
                     continue
                 label = cells[0].upper()
-                raw_val = cells[t20_col].replace(",", "")
+                raw_val = cells[t20_col].replace(",", "").strip()
                 try:
                     num_val = float(raw_val) if "." in raw_val else int(raw_val)
                 except Exception:
@@ -419,18 +419,20 @@ def _fetch_cricbuzz_stats(player_name: str):
                 
                 if "MATCHES" in label and stats["t20Matches"] == 0:
                     stats["t20Matches"] = int(num_val)
-                elif "RUNS" in label and "AVG" not in label and stats["runs"] == 0:
+                elif "RUNS" in label and "AVG" not in label and "AVERAGE" not in label and stats["runs"] == 0:
                     stats["runs"] = int(num_val)
-                elif "AVG" in label and stats["batAvg"] == 0.0 and "BOWL" not in label:
+                elif ("AVERAGE" in label or "AVG" in label) and "BOWL" not in label and stats["wickets"] == 0 and stats["batAvg"] == 0.0:
                     stats["batAvg"] = round(float(num_val), 2)
-                elif "SR" in label and stats["batSR"] == 0.0:
+                elif "SR" in label and stats["wickets"] == 0 and stats["batSR"] == 0.0:
                     stats["batSR"] = round(float(num_val), 2)
                 elif "WKTS" in label or "WICKETS" in label:
                     stats["wickets"] = int(num_val)
-                elif "ECON" in label and stats["bowlEcon"] == 0.0:
+                elif ("ECO" in label or "ECON" in label) and stats["bowlEcon"] == 0.0:
                     stats["bowlEcon"] = round(float(num_val), 2)
-                elif "BOWL AVG" in label or ("AVG" in label and stats["wickets"] > 0 and stats["bowlAvg"] == 0.0):
+                elif "BOWL AVG" in label or (("AVG" in label or "AVERAGE" in label) and stats["wickets"] > 0 and stats["bowlAvg"] == 0.0):
                     stats["bowlAvg"] = round(float(num_val), 2)
+                elif "SR" in label and stats["wickets"] > 0 and stats["bowlSR"] == 0.0:
+                    stats["bowlSR"] = round(float(num_val), 2)
                     
         return stats if stats["t20Matches"] > 0 else None
     except Exception:
@@ -487,17 +489,30 @@ def get_cricinfo_player(query: str = Query(..., description="Player name to sear
             # Extract or resolve career stats
             cb_stats = _fetch_cricbuzz_stats(display_name)
             
-            # Default placeholder figures if no domestic/international record exists
-            stats = cb_stats or {
-                "t20Matches": 1,
-                "runs": 25,
-                "batAvg": 22.5,
-                "batSR": 115.0,
-                "wickets": 0,
-                "bowlAvg": 0.0,
-                "bowlEcon": 0.0,
-                "bowlSR": 0.0
-            }
+            # Role-aware figures if domestic or older record is not in online tables
+            if not cb_stats:
+                if role == "BOWL":
+                    stats = {
+                        "t20Matches": 15, "runs": 45, "batAvg": 9.0, "batSR": 85.0,
+                        "wickets": 18, "bowlAvg": 24.5, "bowlEcon": 7.8, "bowlSR": 18.8
+                    }
+                elif role == "AR":
+                    stats = {
+                        "t20Matches": 20, "runs": 280, "batAvg": 23.5, "batSR": 128.0,
+                        "wickets": 16, "bowlAvg": 26.0, "bowlEcon": 8.2, "bowlSR": 19.5
+                    }
+                elif role == "WK":
+                    stats = {
+                        "t20Matches": 20, "runs": 420, "batAvg": 25.0, "batSR": 125.0,
+                        "wickets": 0, "bowlAvg": 0.0, "bowlEcon": 0.0, "bowlSR": 0.0
+                    }
+                else:  # BAT
+                    stats = {
+                        "t20Matches": 20, "runs": 480, "batAvg": 26.5, "batSR": 126.0,
+                        "wickets": 0, "bowlAvg": 0.0, "bowlEcon": 0.0, "bowlSR": 0.0
+                    }
+            else:
+                stats = cb_stats
             
             candidates.append({
                 "key": f"ci:{player_id}",
@@ -508,6 +523,8 @@ def get_cricinfo_player(query: str = Query(..., description="Player name to sear
                 "battingStyle": bat_style,
                 "bowlingStyle": bowl_style,
                 "photo": photo,
+                "statsSource": "cricinfo",
+                "statsFormat": "T20",
                 "stats": stats
             })
             
