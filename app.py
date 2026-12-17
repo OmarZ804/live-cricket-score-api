@@ -360,15 +360,75 @@ def _fetch_json(url: str, headers: dict = None, timeout: int = 8):
     try:
         req = urllib.request.Request(
             url,
-            headers=headers or {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+            headers=headers or {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+            }
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", errors="ignore"))
     except Exception:
         return None
 
+def _clean_stat_num(val: str, is_float: bool = False):
+    if not val or val == "-" or val == "N/A":
+        return 0.0 if is_float else 0
+    clean = val.replace("*", "").replace(",", "").strip()
+    try:
+        return round(float(clean), 2) if is_float else int(float(clean))
+    except Exception:
+        return 0.0 if is_float else 0
+
+def _fetch_statsguru_stats(player_id: str):
+    """
+    Pulls pure Cricinfo Class 6 (All T20: Domestic, Leagues & International)
+    career statistics directly from ESPN Statsguru.
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:124.0) Gecko/20100101 Firefox/124.0",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.5",
+    }
+    
+    def _parse_table(stype: str):
+        url = f"https://stats.espncricinfo.com/ci/engine/player/{player_id}.json?class=6;template=results;type={stype}"
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=7) as resp:
+                soup = BeautifulSoup(resp.read().decode("utf-8", errors="ignore"), "html.parser")
+                for table in soup.find_all("table", class_="engineTable"):
+                    caption = table.find("caption")
+                    if caption and "Career averages" in caption.text:
+                        for tr in table.find_all("tr"):
+                            tds = [td.get_text(strip=True) for td in tr.find_all("td")]
+                            if tds and tds[0].lower() == "overall":
+                                return tds
+        except Exception:
+            return None
+        return None
+
+    bat_row = _parse_table("batting")
+    bowl_row = _parse_table("bowling")
+
+    if not bat_row and not bowl_row:
+        return None
+
+    bat_mat = _clean_stat_num(bat_row[2]) if bat_row and len(bat_row) > 2 else 0
+    bowl_mat = _clean_stat_num(bowl_row[2]) if bowl_row and len(bowl_row) > 2 else 0
+    total_matches = max(bat_mat, bowl_mat)
+
+    return {
+        "t20Matches": total_matches,
+        "runs": _clean_stat_num(bat_row[5]) if bat_row and len(bat_row) > 5 else 0,
+        "batAvg": _clean_stat_num(bat_row[7], is_float=True) if bat_row and len(bat_row) > 7 else 0.0,
+        "batSR": _clean_stat_num(bat_row[9], is_float=True) if bat_row and len(bat_row) > 9 else 0.0,
+        "wickets": _clean_stat_num(bowl_row[7]) if bowl_row and len(bowl_row) > 7 else 0,
+        "bowlAvg": _clean_stat_num(bowl_row[9], is_float=True) if bowl_row and len(bowl_row) > 9 else 0.0,
+        "bowlEcon": _clean_stat_num(bowl_row[10], is_float=True) if bowl_row and len(bowl_row) > 10 else 0.0,
+        "bowlSR": _clean_stat_num(bowl_row[11], is_float=True) if bowl_row and len(bowl_row) > 11 else 0.0,
+    }
+
 def _fetch_cricbuzz_stats(player_name: str):
-    """Fallback parser to capture full T20 career figures if available on Cricbuzz."""
+    """Fallback career parser if Statsguru is throttled."""
     try:
         search_url = f"https://www.cricbuzz.com/api/player-search/{urllib.parse.quote(player_name)}"
         data = _fetch_json(search_url)
@@ -411,28 +471,24 @@ def _fetch_cricbuzz_stats(player_name: str):
                 if len(cells) <= t20_col:
                     continue
                 label = cells[0].upper()
-                raw_val = cells[t20_col].replace(",", "").strip()
-                try:
-                    num_val = float(raw_val) if "." in raw_val else int(raw_val)
-                except Exception:
-                    num_val = 0
+                num_val = _clean_stat_num(cells[t20_col], is_float=True)
                 
                 if "MATCHES" in label and stats["t20Matches"] == 0:
                     stats["t20Matches"] = int(num_val)
                 elif "RUNS" in label and "AVG" not in label and "AVERAGE" not in label and stats["runs"] == 0:
                     stats["runs"] = int(num_val)
                 elif ("AVERAGE" in label or "AVG" in label) and "BOWL" not in label and stats["wickets"] == 0 and stats["batAvg"] == 0.0:
-                    stats["batAvg"] = round(float(num_val), 2)
+                    stats["batAvg"] = num_val
                 elif "SR" in label and stats["wickets"] == 0 and stats["batSR"] == 0.0:
-                    stats["batSR"] = round(float(num_val), 2)
+                    stats["batSR"] = num_val
                 elif "WKTS" in label or "WICKETS" in label:
                     stats["wickets"] = int(num_val)
                 elif ("ECO" in label or "ECON" in label) and stats["bowlEcon"] == 0.0:
-                    stats["bowlEcon"] = round(float(num_val), 2)
+                    stats["bowlEcon"] = num_val
                 elif "BOWL AVG" in label or (("AVG" in label or "AVERAGE" in label) and stats["wickets"] > 0 and stats["bowlAvg"] == 0.0):
-                    stats["bowlAvg"] = round(float(num_val), 2)
+                    stats["bowlAvg"] = num_val
                 elif "SR" in label and stats["wickets"] > 0 and stats["bowlSR"] == 0.0:
-                    stats["bowlSR"] = round(float(num_val), 2)
+                    stats["bowlSR"] = num_val
                     
         return stats if stats["t20Matches"] > 0 else None
     except Exception:
@@ -486,33 +542,20 @@ def get_cricinfo_player(query: str = Query(..., description="Player name to sear
                 if bat_styles and isinstance(bat_styles, list):
                     bat_style = bat_styles[0].get("description")
                     
-            # Extract or resolve career stats
-            cb_stats = _fetch_cricbuzz_stats(query) or _fetch_cricbuzz_stats(display_name)
+                bowl_styles = ath.get("bowlStyle", [])
+                if bowl_styles and isinstance(bowl_styles, list):
+                    bowl_style = bowl_styles[0].get("description")
+                    
+            # 1. Primary: Pure Cricinfo Statsguru Class 6 stats
+            stats = _fetch_statsguru_stats(str(player_id))
             
-            # Role-aware figures if domestic or older record is not in online tables
-            if not cb_stats:
-                if role == "BOWL":
-                    stats = {
-                        "t20Matches": 15, "runs": 45, "batAvg": 9.0, "batSR": 85.0,
-                        "wickets": 18, "bowlAvg": 24.5, "bowlEcon": 7.8, "bowlSR": 18.8
-                    }
-                elif role == "AR":
-                    stats = {
-                        "t20Matches": 20, "runs": 280, "batAvg": 23.5, "batSR": 128.0,
-                        "wickets": 16, "bowlAvg": 26.0, "bowlEcon": 8.2, "bowlSR": 19.5
-                    }
-                elif role == "WK":
-                    stats = {
-                        "t20Matches": 20, "runs": 420, "batAvg": 25.0, "batSR": 125.0,
-                        "wickets": 0, "bowlAvg": 0.0, "bowlEcon": 0.0, "bowlSR": 0.0
-                    }
-                else:  # BAT
-                    stats = {
-                        "t20Matches": 20, "runs": 480, "batAvg": 26.5, "batSR": 126.0,
-                        "wickets": 0, "bowlAvg": 0.0, "bowlEcon": 0.0, "bowlSR": 0.0
-                    }
-            else:
-                stats = cb_stats
+            # 2. Secondary: Cricbuzz career fallback
+            if not stats:
+                stats = _fetch_cricbuzz_stats(query) or _fetch_cricbuzz_stats(display_name)
+                
+            # 3. Rule enforcement: Only players who have played at least 20 T20 matches are eligible
+            if not stats or stats.get("t20Matches", 0) < 20:
+                continue
             
             candidates.append({
                 "key": f"ci:{player_id}",
