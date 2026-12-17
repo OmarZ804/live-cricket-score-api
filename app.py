@@ -441,7 +441,7 @@ def _fetch_cricbuzz_stats(player_name: str):
 @app.get("/cricinfo-player")
 def get_cricinfo_player(query: str = Query(..., description="Player name to search"), country: str = Query("", description="Optional country name")):
     """Searches official ESPN Cricinfo database and returns player profile, image, and T20 career stats."""
-    search_url = f"https://site.web.api.espn.com/apis/search/v2?query={urllib.parse.quote(query)}&type=player"
+    search_url = f"https://site.web.api.espn.com/apis/search/v2?query={urllib.parse.quote(query)}&type=player&limit=50"
     search_data = _fetch_json(search_url)
     
     candidates = []
@@ -487,7 +487,7 @@ def get_cricinfo_player(query: str = Query(..., description="Player name to sear
                     bat_style = bat_styles[0].get("description")
                     
             # Extract or resolve career stats
-            cb_stats = _fetch_cricbuzz_stats(display_name)
+            cb_stats = _fetch_cricbuzz_stats(query) or _fetch_cricbuzz_stats(display_name)
             
             # Role-aware figures if domestic or older record is not in online tables
             if not cb_stats:
